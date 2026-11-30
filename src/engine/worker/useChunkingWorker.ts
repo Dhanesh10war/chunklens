@@ -13,14 +13,8 @@ const WATCHDOG_TIMEOUT_MS = 30000;
 
 /**
  * Custom React hook that offloads document chunking and BPE tokenization
- * to a dedicated background Web Worker, ensuring the UI remains at 60 FPS
- * during rapid parameter adjustments on large documents.
- * 
- * Features:
- * - Explicit error reporting when worker throws exceptions
- * - 30-second watchdog timer to recover from hanging calculations
- * - Automatic recovery on next input/parameter change
- * - Synchronous fallback in non-Worker environments (Vitest/Node/SSR)
+ * to a dedicated background Web Worker with latest-wins queue scheduling,
+ * ensuring the UI stays completely fluid at 60-120 FPS during slider dragging.
  */
 export function useChunkingWorker(
   text: string,
@@ -51,6 +45,8 @@ export function useChunkingWorker(
 
   const workerRef = useRef<Worker | null>(null);
   const requestIdRef = useRef<number>(0);
+  const isWorkerBusyRef = useRef<boolean>(false);
+  const pendingPayloadRef = useRef<{ text: string; config: ChunkingConfig } | null>(null);
   const watchdogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearWatchdog = useCallback(() => {
@@ -59,6 +55,44 @@ export function useChunkingWorker(
       watchdogTimerRef.current = null;
     }
   }, []);
+
+  const dispatchToWorker = useCallback((reqText: string, reqConfig: ChunkingConfig) => {
+    if (!workerRef.current) return;
+
+    if (isWorkerBusyRef.current) {
+      // Worker is currently calculating; stage latest parameters without clogging worker event queue
+      pendingPayloadRef.current = { text: reqText, config: reqConfig };
+      return;
+    }
+
+    isWorkerBusyRef.current = true;
+    const nextId = ++requestIdRef.current;
+    setIsProcessing(true);
+    setError(null);
+
+    const request: ChunkWorkerRequest = {
+      id: nextId,
+      text: reqText,
+      config: reqConfig,
+    };
+
+    clearWatchdog();
+    watchdogTimerRef.current = setTimeout(() => {
+      if (requestIdRef.current === nextId) {
+        console.error(`Chunking worker timed out after ${WATCHDOG_TIMEOUT_MS / 1000}s. Terminating and recovering.`);
+        isWorkerBusyRef.current = false;
+        pendingPayloadRef.current = null;
+        if (workerRef.current) {
+          workerRef.current.terminate();
+          workerRef.current = createWorkerInstance();
+        }
+        setIsProcessing(false);
+        setError('Chunking worker timed out after 30 seconds; worker was restarted to protect responsiveness.');
+      }
+    }, WATCHDOG_TIMEOUT_MS);
+
+    workerRef.current.postMessage(request);
+  }, [clearWatchdog]);
 
   const createWorkerInstance = useCallback((): Worker | null => {
     if (typeof window === 'undefined' || typeof Worker === 'undefined') {
@@ -73,7 +107,9 @@ export function useChunkingWorker(
 
       worker.onmessage = (event: MessageEvent<ChunkWorkerResponse>) => {
         const { id, result: workerResult, error: workerError } = event.data;
-        // Ignore stale responses from earlier rapid slider moves
+        isWorkerBusyRef.current = false;
+
+        // Apply result if this matches the latest dispatched ID
         if (id === requestIdRef.current) {
           clearWatchdog();
           setIsProcessing(false);
@@ -85,10 +121,19 @@ export function useChunkingWorker(
             setError(null);
           }
         }
+
+        // If new parameter changes arrived while worker was busy, immediately run latest state
+        if (pendingPayloadRef.current) {
+          const next = pendingPayloadRef.current;
+          pendingPayloadRef.current = null;
+          dispatchToWorker(next.text, next.config);
+        }
       };
 
       worker.onerror = (err) => {
         console.error('Chunking Worker runtime error:', err);
+        isWorkerBusyRef.current = false;
+        pendingPayloadRef.current = null;
         clearWatchdog();
         setError(err.message || 'Worker thread encountered an unhandled error.');
         setIsProcessing(false);
@@ -99,7 +144,7 @@ export function useChunkingWorker(
       console.warn('Web Worker initialization failed; falling back to main-thread execution:', e);
       return null;
     }
-  }, [clearWatchdog]);
+  }, [clearWatchdog, dispatchToWorker]);
 
   // Initialize Web Worker instance on mount
   useEffect(() => {
@@ -117,33 +162,8 @@ export function useChunkingWorker(
 
   // Dispatch chunking request whenever input text or parameters change
   useEffect(() => {
-    clearWatchdog();
-
     if (workerRef.current) {
-      const nextId = ++requestIdRef.current;
-      setIsProcessing(true);
-      setError(null); // Clear previous error to allow clean recovery
-
-      const request: ChunkWorkerRequest = {
-        id: nextId,
-        text,
-        config,
-      };
-
-      // Set 30-second watchdog timer
-      watchdogTimerRef.current = setTimeout(() => {
-        if (requestIdRef.current === nextId) {
-          console.error(`Chunking worker timed out after ${WATCHDOG_TIMEOUT_MS / 1000}s. Terminating and recovering.`);
-          if (workerRef.current) {
-            workerRef.current.terminate();
-            workerRef.current = createWorkerInstance();
-          }
-          setIsProcessing(false);
-          setError('Chunking worker timed out after 30 seconds; worker was restarted to protect responsiveness.');
-        }
-      }, WATCHDOG_TIMEOUT_MS);
-
-      workerRef.current.postMessage(request);
+      dispatchToWorker(text, config);
     } else {
       // Synchronous fallback for test/unsupported environments
       try {
@@ -156,7 +176,7 @@ export function useChunkingWorker(
         setIsProcessing(false);
       }
     }
-  }, [text, config, clearWatchdog, createWorkerInstance]);
+  }, [text, config, dispatchToWorker]);
 
   return { result, isProcessing, error };
 }

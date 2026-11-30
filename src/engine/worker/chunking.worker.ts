@@ -1,5 +1,6 @@
 import { executeChunking } from '../chunkers';
 import { ChunkingConfig, ChunkingResult } from '../types';
+import { warmupTokenizer } from '../tokenizers/tokenizer';
 
 export interface ChunkWorkerRequest {
   id: number;
@@ -12,6 +13,13 @@ export interface ChunkWorkerResponse {
   result?: ChunkingResult;
   error?: string;
   durationMs: number;
+}
+
+// Pre-warm BPE tokenizer in background worker thread upon initialization
+try {
+  warmupTokenizer('o200k_base');
+} catch (e) {
+  // Silent fallback if worker environment has restricted init
 }
 
 self.onmessage = (event: MessageEvent<ChunkWorkerRequest>) => {

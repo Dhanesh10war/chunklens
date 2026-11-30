@@ -4,6 +4,10 @@ import { TokenizerEncoding } from '../types';
 // Cache encoding instances to avoid repeated initialization overhead
 const encodingCache: Partial<Record<TokenizerEncoding, Tiktoken>> = {};
 
+// High-performance bounded token count cache for hot string slices during recursive chunking
+const tokenCountCache = new Map<string, number>();
+const MAX_TOKEN_CACHE_SIZE = 10000;
+
 export function getTokenizer(encoding: TokenizerEncoding = 'o200k_base'): Tiktoken {
   if (!encodingCache[encoding]) {
     try {
@@ -22,13 +26,49 @@ export function getTokenizer(encoding: TokenizerEncoding = 'o200k_base'): Tiktok
 }
 
 /**
- * Counts exact BPE tokens for given text
+ * Pre-warms the tokenizer instance in idle or background worker time
+ */
+export function warmupTokenizer(encoding: TokenizerEncoding = 'o200k_base'): void {
+  try {
+    getTokenizer(encoding);
+  } catch (err) {
+    console.warn('Tokenizer pre-warm failed:', err);
+  }
+}
+
+/**
+ * Counts exact BPE tokens for given text with sub-millisecond memoized lookup
  */
 export function countTokens(text: string, encoding: TokenizerEncoding = 'o200k_base'): number {
   if (!text) return 0;
+
+  // Cache lookups for spans up to 4096 characters to accelerate recursive chunking
+  const shouldCache = text.length <= 4096;
+  const cacheKey = shouldCache ? `${encoding}:${text}` : null;
+
+  if (cacheKey) {
+    const cached = tokenCountCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+  }
+
   try {
     const enc = getTokenizer(encoding);
-    return enc.encode(text).length;
+    const count = enc.encode(text).length;
+
+    if (cacheKey) {
+      if (tokenCountCache.size >= MAX_TOKEN_CACHE_SIZE) {
+        // Evict oldest 1,000 entries
+        const iterator = tokenCountCache.keys();
+        for (let i = 0; i < 1000; i++) {
+          const key = iterator.next().value;
+          if (key) tokenCountCache.delete(key);
+          else break;
+        }
+      }
+      tokenCountCache.set(cacheKey, count);
+    }
+
+    return count;
   } catch (e) {
     // Fallback heuristic: roughly ~4 chars per token if tokenizer encounters unhandled edge
     console.warn('Tokenizer fallback count used:', e);

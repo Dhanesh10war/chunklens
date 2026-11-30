@@ -40,6 +40,7 @@ media/*.mp4
 media/*.png
 media/*.webm
 media/*.txt
+media/*.json
 media/raw/
 media/frames/
 
